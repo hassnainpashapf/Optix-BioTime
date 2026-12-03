@@ -1,5 +1,6 @@
 import net from 'node:net';
 import ZKLib from 'node-zklib';
+import zkUtils from 'node-zklib/utils.js';
 import { db, getSettings } from './db.js';
 import { emit } from './events.js';
 import { logEvent } from './devsync.js';
@@ -59,12 +60,50 @@ async function authenticate(zk, key) {
 
 // The library drops the punch code, so the attendance records are read here (40 bytes each: user id, time, ..., punch code at byte 31)
 const GET_LOGS = Buffer.from([0x01, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+// The upstream reader pipelines every 64 KB request. Large ZKTeco clocks may
+// stop answering part-way through, while the reader resolves with partial data.
+// Request each chunk only after the preceding one has arrived in full.
+export async function readCompleteLogBuffer(tcp) {
+  tcp.replyId++;
+  const req = zkUtils.createTCPHeader(1503, tcp.sessionId, tcp.replyId, GET_LOGS);
+  const reply = await tcp.requestData(req);
+  const header = zkUtils.decodeTCPHeader(reply.subarray(0, 16));
+  if (header.commandId === 1501) return reply.subarray(16);
+  if (![1500, 2000].includes(header.commandId)) throw new Error(`Device refused attendance transfer (${header.commandId})`);
+  const size = reply.subarray(16).readUIntLE(1, 4);
+  if (size > 100000000) throw new Error('Device reported an invalid attendance transfer size');
+  const chunks = [];
+  for (let offset = 0; offset < size; offset += 65472) {
+    const wanted = Math.min(65472, size - offset);
+    const chunk = await new Promise((resolve, reject) => {
+      let pending = Buffer.alloc(0), body = Buffer.alloc(0), done = false;
+      const finish = (err, data) => { if (done) return; done = true; clearTimeout(timer); tcp.socket.off('data', onData); tcp.socket.off('close', onClose); err ? reject(err) : resolve(data); };
+      const onClose = () => finish(new Error('Device disconnected during attendance transfer'));
+      const onData = data => {
+        pending = Buffer.concat([pending, data]);
+        while (pending.length >= 8) {
+          const frame = 8 + pending.readUInt16LE(4);
+          if (frame < 16 || pending.length < frame) break;
+          body = Buffer.concat([body, pending.subarray(16, frame)]);
+          pending = pending.subarray(frame);
+          if (body.length >= wanted + 8) return finish(null, body.subarray(8, 8 + wanted));
+        }
+      };
+      const timer = setTimeout(() => finish(new Error(`Attendance transfer timed out at ${offset} of ${size} bytes`)), 30000);
+      tcp.socket.on('data', onData); tcp.socket.once('close', onClose);
+      tcp.sendChunkRequest(offset, wanted);
+    });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
 const p2 = (n) => String(n).padStart(2, '0');
 function zkTime(t) { const s = t % 60; t = (t - s) / 60; const mi = t % 60; t = (t - mi) / 60; const h = t % 24; t = (t - h) / 24; const d = t % 31 + 1; t = (t - (d - 1)) / 31; const mo = t % 12; t = (t - mo) / 12; return `${t + 2000}-${p2(mo + 1)}-${p2(d)} ${p2(h)}:${p2(mi)}:${p2(s)}`; }
 async function readLogs(zk) {
   const tcp = zk.zklibTcp; await tcp.freeData();
-  const raw = await tcp.readWithBuffer(GET_LOGS); await tcp.freeData();
-  let buf = raw.data.subarray(4); const out = [];
+  const data = await readCompleteLogBuffer(tcp); await tcp.freeData();
+  if (data.length < 4 || data.length < data.readUInt32LE(0) + 4) throw new Error('Incomplete attendance transfer from device');
+  let buf = data.subarray(4); const out = [];
   while (buf.length >= 40) {
     const code = buf.subarray(2, 11).toString('ascii').split('\0')[0], ts = zkTime(buf.readUInt32LE(27));
     if (code && ts >= '2001-01-02') out.push({ code, ts, state: buf[31] <= 15 ? buf[31] : null, verify: buf[26] }); // empty slots and reset-clock records (year 2000) are not punches
